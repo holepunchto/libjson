@@ -1,11 +1,9 @@
 #include <assert.h>
-#include <ctype.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <utf.h>
-#include <wchar.h>
 
 #include "../include/json.h"
 
@@ -19,6 +17,11 @@
 
 #define json_to(t, value) (assert(value->type == json_##t), (json_##t##_t *) value)
 
+typedef enum {
+  json_string_utf8,
+  json_string_utf16le,
+} json_encoding_t;
+
 typedef struct json_null_s json_null_t;
 typedef struct json_boolean_s json_boolean_t;
 typedef struct json_number_s json_number_t;
@@ -26,9 +29,8 @@ typedef struct json_string_s json_string_t;
 typedef struct json_array_s json_array_t;
 typedef struct json_property_s json_property_t;
 typedef struct json_object_s json_object_t;
-typedef struct json_utf8_encoder_s json_utf8_encoder_t;
-typedef struct json_utf16_encoder_s json_utf16_encoder_t;
-typedef struct json_utf8_decoder_s json_utf8_decoder_t;
+typedef struct json_encoder_s json_encoder_t;
+typedef struct json_decoder_s json_decoder_t;
 
 struct json_s {
   json_type_t type;
@@ -52,13 +54,11 @@ struct json_number_s {
 struct json_string_s {
   json_type_t type;
   int refs;
-  enum {
-    json_string_utf8,
-    json_string_utf16le,
-  } encoding;
+  json_encoding_t encoding;
   union {
     utf8_t *utf8;
     utf16_t *utf16le;
+    void *data;
   } value;
 };
 
@@ -81,22 +81,25 @@ struct json_object_s {
   json_property_t properties[];
 };
 
-struct json_utf8_encoder_s {
-  utf8_t *value;
+struct json_encoder_s {
+  json_encoding_t encoding;
+  union {
+    utf8_t *utf8;
+    utf16_t *utf16le;
+    void *data;
+  } value;
   size_t len;
   size_t capacity;
 };
 
-struct json_utf16_encoder_s {
-  utf16_t *value;
+struct json_decoder_s {
+  json_encoding_t encoding;
+  union {
+    const utf8_t *utf8;
+    const utf16_t *utf16le;
+  } buffer;
+  size_t offset;
   size_t len;
-  size_t capacity;
-};
-
-struct json_utf8_decoder_s {
-  const utf8_t *value;
-  const utf8_t *start;
-  const utf8_t *end;
 };
 
 json_type_t
@@ -135,13 +138,15 @@ json__equal_number(const json_number_t *a, const json_number_t *b) {
 static inline size_t
 json__utf16_length(const utf16_t *s) {
   size_t len = 0;
-  while (s[len] != 0) len++;
+  while (s[len] != 0)
+    len++;
   return len;
 }
 
 static inline int
 json__utf16_compare(const utf16_t *a, const utf16_t *b) {
-  while (*a != 0 && *a == *b) a++, b++;
+  while (*a != 0 && *a == *b)
+    a++, b++;
 
   return *a < *b ? -1 : *a > *b ? 1
                                 : 0;
@@ -537,7 +542,7 @@ json_create_string_utf16le(const utf16_t *value, size_t len, json_t **result) {
   str->refs = 1;
   str->encoding = json_string_utf16le;
   str->value.utf16le = data;
-  str->value.utf16le[len] = L'\0';
+  str->value.utf16le[len] = 0;
 
   memcpy(str->value.utf8, value, len * sizeof(utf16_t));
 
@@ -631,7 +636,7 @@ json_create_object(size_t len, json_t **result) {
   obj->len = len;
 
   for (size_t i = 0, n = obj->len; i < n; i++) {
-    obj->properties[i] = (json_property_t) {
+    obj->properties[i] = (json_property_t){
       .key = (json_t *) &json__null,
       .value = (json_t *) &json__null,
     };
@@ -755,204 +760,245 @@ json_object_delete(json_t *object, const json_t *key) {
   return -1;
 }
 
-static inline int
-json__utf8_encoder_ensure_capacity(json_utf8_encoder_t *enc, size_t len) {
-  if (enc->len + len <= enc->capacity) return 0;
+static inline size_t
+json__write_unit(json_encoding_t encoding, void *data, size_t i, utf32_t unit) {
+  if (data == NULL) return 1;
 
-  while (enc->len + len > enc->capacity) {
-    if (enc->capacity) enc->capacity *= 2;
-    else enc->capacity = 16;
+  if (encoding == json_string_utf8) ((utf8_t *) data)[i] = (utf8_t) unit;
+  else ((utf16_t *) data)[i] = (utf16_t) unit;
+
+  return 1;
+}
+
+// Writes `code` to `data` in `encoding` and returns the number of code units it
+// takes, or only measures it when `data` is NULL.
+static inline size_t
+json__write_code(json_encoding_t encoding, void *data, size_t i, utf32_t code) {
+  if (encoding == json_string_utf8) {
+    // A surrogate that pairs with nothing has no scalar value, and UTF-8 holds
+    // scalar values only.
+    if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd;
+
+    if (data == NULL) return utf8_length_from_utf32(&code, 1);
+
+    return utf32_convert_to_utf8(&code, 1, &((utf8_t *) data)[i]);
   }
 
-  utf8_t *value = realloc(enc->value, (enc->capacity + 1) * sizeof(utf8_t));
+  if (code < 0x10000) return json__write_unit(encoding, data, i, code);
+
+  code -= 0x10000;
+
+  json__write_unit(encoding, data, i, 0xd800 + (code >> 10));
+  json__write_unit(encoding, data, i + 1, 0xdc00 + (code & 0x3ff));
+
+  return 2;
+}
+
+static inline utf32_t
+json__read_code_utf8(const utf8_t *data, size_t len, size_t *i) {
+  utf32_t code = data[(*i)++];
+
+  if (code < 0x80) return code;
+
+  size_t n;
+
+  if ((code & 0xe0) == 0xc0) n = 1, code &= 0x1f;
+  else if ((code & 0xf0) == 0xe0) n = 2, code &= 0x0f;
+  else if ((code & 0xf8) == 0xf0) n = 3, code &= 0x07;
+  else return 0xfffd;
+
+  while (n-- > 0) {
+    if (*i >= len || (data[*i] & 0xc0) != 0x80) return 0xfffd;
+
+    code = (code << 6) | (data[(*i)++] & 0x3f);
+  }
+
+  return code;
+}
+
+static inline utf32_t
+json__read_code_utf16le(const utf16_t *data, size_t len, size_t *i) {
+  utf32_t code = data[(*i)++];
+
+  if (code >= 0xd800 && code <= 0xdbff && *i < len && data[*i] >= 0xdc00 && data[*i] <= 0xdfff) {
+    code = 0x10000 + ((code - 0xd800) << 10) + (data[(*i)++] - 0xdc00);
+  }
+
+  return code;
+}
+
+static inline size_t
+json__encoding_unit_size(json_encoding_t encoding) {
+  return encoding == json_string_utf8 ? sizeof(utf8_t) : sizeof(utf16_t);
+}
+
+static inline int
+json__encoder_ensure_capacity(json_encoder_t *enc, size_t len) {
+  size_t capacity = enc->capacity;
+
+  if (enc->len + len <= capacity) return 0;
+
+  while (enc->len + len > capacity) {
+    if (capacity) capacity *= 2;
+    else capacity = 16;
+  }
+
+  // The extra unit leaves room for the terminating null.
+  void *value = realloc(enc->value.data, (capacity + 1) * json__encoding_unit_size(enc->encoding));
 
   if (value == NULL) return -1;
 
-  enc->value = value;
+  enc->value.data = value;
+  enc->capacity = capacity;
 
   return 0;
 }
 
+static inline void
+json__encoder_put(json_encoder_t *enc, utf32_t unit) {
+  if (enc->encoding == json_string_utf8) enc->value.utf8[enc->len++] = (utf8_t) unit;
+  else enc->value.utf16le[enc->len++] = (utf16_t) unit;
+}
+
 static inline int
-json__utf8_encoder_append(json_utf8_encoder_t *enc, utf8_t *value, size_t len) {
+json__encoder_append_unit(json_encoder_t *enc, utf32_t unit) {
   int err;
 
-  if (len == (size_t) -1) len = strlen((char *) value);
-
-  err = json__utf8_encoder_ensure_capacity(enc, len);
+  err = json__encoder_ensure_capacity(enc, 1);
   if (err < 0) return err;
 
-  memcpy(&enc->value[enc->len], value, len * sizeof(utf8_t));
-
-  enc->value[enc->len += len] = '\0';
+  json__encoder_put(enc, unit);
 
   return 0;
 }
 
 static inline int
-json__utf16_encoder_ensure_capacity(json_utf16_encoder_t *enc, size_t len) {
-  if (enc->len + len <= enc->capacity) return 0;
-
-  while (enc->len + len > enc->capacity) {
-    if (enc->capacity) enc->capacity *= 2;
-    else enc->capacity = 16;
-  }
-
-  utf16_t *value = realloc(enc->value, (enc->capacity + 1) * sizeof(utf16_t));
-
-  if (value == NULL) return -1;
-
-  enc->value = value;
-
-  return 0;
-}
-
-static inline int
-json__utf16_encoder_append(json_utf16_encoder_t *enc, utf16_t *value, size_t len) {
+json__encoder_append_code(json_encoder_t *enc, utf32_t code) {
   int err;
 
-  if (len == (size_t) -1) len = json__utf16_length(value);
-
-  err = json__utf16_encoder_ensure_capacity(enc, len);
+  err = json__encoder_ensure_capacity(enc, 4);
   if (err < 0) return err;
 
-  memcpy(&enc->value[enc->len], value, len * sizeof(utf16_t));
-
-  enc->value[enc->len += len] = L'\0';
+  enc->len += json__write_code(enc->encoding, enc->value.data, enc->len, code);
 
   return 0;
 }
 
 static inline int
-json__encode_utf8(const json_t *value, json_utf8_encoder_t *enc);
-
-static inline int
-json__encode_utf8_null(json_utf8_encoder_t *enc) {
-  return json__utf8_encoder_append(enc, (utf8_t *) "null", 4);
-}
-
-static inline int
-json__encode_utf8_boolean(const json_boolean_t *boolean, json_utf8_encoder_t *enc) {
-  return json__utf8_encoder_append(enc, boolean->value ? (utf8_t *) "true" : (utf8_t *) "false", boolean->value ? 4 : 5);
-}
-
-static inline int
-json__encode_utf8_number(const json_number_t *number, json_utf8_encoder_t *enc) {
+json__encoder_append_ascii(json_encoder_t *enc, const char *value, size_t len) {
   int err;
 
-  size_t len = snprintf(NULL, 0, "%.17g", number->value);
-
-  err = json__utf8_encoder_ensure_capacity(enc, len);
+  err = json__encoder_ensure_capacity(enc, len);
   if (err < 0) return err;
-
-  snprintf((char *) &enc->value[enc->len], len + 1, "%.17g", number->value);
-
-  enc->value[enc->len += len] = '\0';
-
-  return 0;
-}
-
-static inline int
-json__encode_utf8_string(const json_string_t *string, json_utf8_encoder_t *enc) {
-  int err;
-
-  assert(string->encoding == json_string_utf8);
-
-  err = json__utf8_encoder_append(enc, (utf8_t *) "\"", 1);
-  if (err < 0) return err;
-
-  size_t len = strlen((char *) string->value.utf8);
-
-  err = json__utf8_encoder_ensure_capacity(enc, len);
-  if (err < 0) return err;
-
-  utf8_t escaped[6];
 
   for (size_t i = 0; i < len; i++) {
-    utf8_t c = string->value.utf8[i];
-
-    if (c >= 32 && c != '\"' && c != '\\') {
-      err = json__utf8_encoder_append(enc, &c, 1);
-      if (err < 0) return err;
-    } else {
-      err = json__utf8_encoder_append(enc, (utf8_t *) "\\", 1);
-      if (err < 0) return err;
-
-      switch (c) {
-      case '\"':
-      case '\\':
-      case '\b':
-      case '\f':
-      case '\n':
-      case '\r':
-      case '\t':
-        err = json__utf8_encoder_append(enc, &c, 1);
-        if (err < 0) return err;
-        break;
-
-      default:
-        err = snprintf((char *) escaped, 6, "u%04x", c);
-        if (err < 0) return err;
-
-        err = json__utf8_encoder_append(enc, escaped, 5);
-        if (err < 0) return err;
-      }
-    }
+    json__encoder_put(enc, (utf8_t) value[i]);
   }
-
-  err = json__utf8_encoder_append(enc, (utf8_t *) "\"", 1);
-  if (err < 0) return err;
 
   return 0;
 }
 
 static inline int
-json__encode_utf8_array(const json_array_t *array, json_utf8_encoder_t *enc) {
+json__encode(const json_t *value, json_encoder_t *enc);
+
+static inline int
+json__encode_null(json_encoder_t *enc) {
+  return json__encoder_append_ascii(enc, "null", 4);
+}
+
+static inline int
+json__encode_boolean(const json_boolean_t *boolean, json_encoder_t *enc) {
+  if (boolean->value) return json__encoder_append_ascii(enc, "true", 4);
+
+  return json__encoder_append_ascii(enc, "false", 5);
+}
+
+static inline int
+json__encode_number(const json_number_t *number, json_encoder_t *enc) {
+  char value[32];
+
+  int len = snprintf(value, sizeof(value), "%.17g", number->value);
+  if (len < 0) return len;
+
+  return json__encoder_append_ascii(enc, value, len);
+}
+
+static inline int
+json__encode_escape(utf32_t c, json_encoder_t *enc) {
+  switch (c) {
+  case '"':
+    return json__encoder_append_ascii(enc, "\\\"", 2);
+  case '\\':
+    return json__encoder_append_ascii(enc, "\\\\", 2);
+  case '\b':
+    return json__encoder_append_ascii(enc, "\\b", 2);
+  case '\f':
+    return json__encoder_append_ascii(enc, "\\f", 2);
+  case '\n':
+    return json__encoder_append_ascii(enc, "\\n", 2);
+  case '\r':
+    return json__encoder_append_ascii(enc, "\\r", 2);
+  case '\t':
+    return json__encoder_append_ascii(enc, "\\t", 2);
+  default: {
+    char escaped[7];
+
+    int len = snprintf(escaped, sizeof(escaped), "\\u%04x", c);
+    if (len < 0) return len;
+
+    return json__encoder_append_ascii(enc, escaped, len);
+  }
+  }
+}
+
+static inline int
+json__encode_string(const json_string_t *string, json_encoder_t *enc) {
   int err;
 
-  err = json__utf8_encoder_append(enc, (utf8_t *) "[", 1);
+  bool utf8 = string->encoding == json_string_utf8;
+
+  size_t len = utf8 ? strlen((char *) string->value.utf8) : json__utf16_length(string->value.utf16le);
+
+  err = json__encoder_append_unit(enc, '"');
   if (err < 0) return err;
 
-  bool first = true;
+  for (size_t i = 0; i < len;) {
+    utf32_t c = utf8 ? json__read_code_utf8(string->value.utf8, len, &i) : json__read_code_utf16le(string->value.utf16le, len, &i);
 
-  for (size_t i = 0, n = array->len; i < n; i++) {
-    if (first) first = false;
-    else {
-      err = json__utf8_encoder_append(enc, (utf8_t *) ",", 1);
-      if (err < 0) return err;
-    }
+    if (c >= 32 && c != '"' && c != '\\') err = json__encoder_append_code(enc, c);
+    else err = json__encode_escape(c, enc);
 
-    err = json__encode_utf8(array->values[i], enc);
     if (err < 0) return err;
   }
 
-  err = json__utf8_encoder_append(enc, (utf8_t *) "]", 1);
-  if (err < 0) return err;
-
-  return 0;
+  return json__encoder_append_unit(enc, '"');
 }
 
 static inline int
-json__encode_utf8_property(const json_property_t *property, json_utf8_encoder_t *enc) {
+json__encode_array(const json_array_t *array, json_encoder_t *enc) {
   int err;
 
-  err = json__encode_utf8_string(json_to(string, property->key), enc);
+  err = json__encoder_append_unit(enc, '[');
   if (err < 0) return err;
 
-  err = json__utf8_encoder_append(enc, (utf8_t *) ":", 1);
-  if (err < 0) return err;
+  for (size_t i = 0, n = array->len; i < n; i++) {
+    if (i > 0) {
+      err = json__encoder_append_unit(enc, ',');
+      if (err < 0) return err;
+    }
 
-  err = json__encode_utf8(property->value, enc);
-  if (err < 0) return err;
+    err = json__encode(array->values[i], enc);
+    if (err < 0) return err;
+  }
 
-  return 0;
+  return json__encoder_append_unit(enc, ']');
 }
 
 static inline int
-json__encode_utf8_object(const json_object_t *object, json_utf8_encoder_t *enc) {
+json__encode_object(const json_object_t *object, json_encoder_t *enc) {
   int err;
 
-  err = json__utf8_encoder_append(enc, (utf8_t *) "{", 1);
+  err = json__encoder_append_unit(enc, '{');
   if (err < 0) return err;
 
   bool first = true;
@@ -964,301 +1010,185 @@ json__encode_utf8_object(const json_object_t *object, json_utf8_encoder_t *enc) 
 
     if (first) first = false;
     else {
-      err = json__utf8_encoder_append(enc, (utf8_t *) ",", 1);
+      err = json__encoder_append_unit(enc, ',');
       if (err < 0) return err;
     }
 
-    err = json__encode_utf8_property(property, enc);
+    err = json__encode_string(json_to(string, property->key), enc);
+    if (err < 0) return err;
+
+    err = json__encoder_append_unit(enc, ':');
+    if (err < 0) return err;
+
+    err = json__encode(property->value, enc);
     if (err < 0) return err;
   }
 
-  err = json__utf8_encoder_append(enc, (utf8_t *) "}", 1);
-  if (err < 0) return err;
-
-  return 0;
+  return json__encoder_append_unit(enc, '}');
 }
 
 static inline int
-json__encode_utf8(const json_t *value, json_utf8_encoder_t *enc) {
+json__encode(const json_t *value, json_encoder_t *enc) {
   switch (value->type) {
   case json_null:
-    return json__encode_utf8_null(enc);
+  default:
+    return json__encode_null(enc);
 
   case json_boolean:
-    return json__encode_utf8_boolean(json_to(boolean, value), enc);
+    return json__encode_boolean(json_to(boolean, value), enc);
 
   case json_number:
-    return json__encode_utf8_number(json_to(number, value), enc);
+    return json__encode_number(json_to(number, value), enc);
 
   case json_string:
-    return json__encode_utf8_string(json_to(string, value), enc);
+    return json__encode_string(json_to(string, value), enc);
 
   case json_array:
-    return json__encode_utf8_array(json_to(array, value), enc);
+    return json__encode_array(json_to(array, value), enc);
 
   case json_object:
-    return json__encode_utf8_object(json_to(object, value), enc);
+    return json__encode_object(json_to(object, value), enc);
   }
+}
+
+static inline int
+json__encode_document(const json_t *value, json_encoding_t encoding, void **result) {
+  int err;
+
+  json_encoder_t enc = {
+    .encoding = encoding,
+    .value.data = NULL,
+    .len = 0,
+    .capacity = 0,
+  };
+
+  err = json__encode(value, &enc);
+
+  if (err < 0) {
+    free(enc.value.data);
+
+    return -1;
+  }
+
+  json__encoder_put(&enc, 0);
+
+  void *data = realloc(enc.value.data, enc.len * json__encoding_unit_size(encoding));
+
+  *result = data ? data : enc.value.data;
+
+  return 0;
 }
 
 int
 json_encode_utf8(const json_t *value, utf8_t **result) {
-  int err;
-
-  json_utf8_encoder_t enc = {
-    .value = NULL,
-    .len = 0,
-    .capacity = 0,
-  };
-
-  err = json__encode_utf8(value, &enc);
-  if (err < 0) goto err;
-
-  *result = realloc(enc.value, (enc.len + 1) * sizeof(utf8_t));
-
-  return 0;
-
-err:
-  free(enc.value);
-
-  return -1;
-}
-
-static inline int
-json__encode_utf16le(const json_t *value, json_utf16_encoder_t *enc);
-
-static inline int
-json__encode_utf16le_null(json_utf16_encoder_t *enc) {
-  return json__utf16_encoder_append(enc, (utf16_t *) L"null", 4);
-}
-
-static inline int
-json__encode_utf16le_boolean(const json_boolean_t *boolean, json_utf16_encoder_t *enc) {
-  return json__utf16_encoder_append(enc, boolean->value ? (utf16_t *) L"true" : (utf16_t *) L"false", boolean->value ? 4 : 5);
-}
-
-static inline int
-json__encode_utf16le_number(const json_number_t *number, json_utf16_encoder_t *enc) {
-  return -1;
-}
-
-static inline int
-json__encode_utf16le_string(const json_string_t *string, json_utf16_encoder_t *enc) {
-  int err;
-
-  assert(string->encoding == json_string_utf16le);
-
-  err = json__utf16_encoder_append(enc, (utf16_t *) L"\"", 1);
-  if (err < 0) return err;
-
-  size_t len = json__utf16_length(string->value.utf16le);
-
-  err = json__utf16_encoder_ensure_capacity(enc, len);
-  if (err < 0) return err;
-
-  utf16_t escaped[6];
-
-  for (size_t i = 0; i < len; i++) {
-    utf16_t c = string->value.utf16le[i];
-
-    if (c >= 32 && c != L'\"' && c != L'\\') {
-      err = json__utf16_encoder_append(enc, &c, 1);
-      if (err < 0) return err;
-    } else {
-      err = json__utf16_encoder_append(enc, (utf16_t *) L"\\", 1);
-      if (err < 0) return err;
-
-      switch (c) {
-      case L'\"':
-      case L'\\':
-      case L'\b':
-      case L'\f':
-      case L'\n':
-      case L'\r':
-      case L'\t':
-        err = json__utf16_encoder_append(enc, &c, 1);
-        if (err < 0) return err;
-        break;
-
-      default:
-        err = swprintf((wchar_t *) escaped, 6, L"u%04x", c);
-        if (err < 0) return err;
-
-        err = json__utf16_encoder_append(enc, escaped, 5);
-        if (err < 0) return err;
-      }
-    }
-  }
-
-  err = json__utf16_encoder_append(enc, (utf16_t *) L"\"", 1);
-  if (err < 0) return err;
-
-  return 0;
-}
-
-static inline int
-json__encode_utf16le_array(const json_array_t *array, json_utf16_encoder_t *enc) {
-  int err;
-
-  err = json__utf16_encoder_append(enc, (utf16_t *) L"[", 1);
-  if (err < 0) return err;
-
-  bool first = true;
-
-  for (size_t i = 0, n = array->len; i < n; i++) {
-    if (first) first = false;
-    else {
-      err = json__utf16_encoder_append(enc, (utf16_t *) L",", 1);
-      if (err < 0) return err;
-    }
-
-    err = json__encode_utf16le(array->values[i], enc);
-    if (err < 0) return err;
-  }
-
-  err = json__utf16_encoder_append(enc, (utf16_t *) L"]", 1);
-  if (err < 0) return err;
-
-  return 0;
-}
-
-static inline int
-json__encode_utf16le_property(const json_property_t *property, json_utf16_encoder_t *enc) {
-  int err;
-
-  err = json__encode_utf16le_string(json_to(string, property->key), enc);
-  if (err < 0) return err;
-
-  err = json__utf16_encoder_append(enc, (utf16_t *) L":", 1);
-  if (err < 0) return err;
-
-  err = json__encode_utf16le(property->value, enc);
-  if (err < 0) return err;
-
-  return 0;
-}
-
-static inline int
-json__encode_utf16le_object(const json_object_t *object, json_utf16_encoder_t *enc) {
-  int err;
-
-  err = json__utf16_encoder_append(enc, (utf16_t *) L"{", 1);
-  if (err < 0) return err;
-
-  bool first = true;
-
-  for (size_t i = 0, n = object->len; i < n; i++) {
-    const json_property_t *property = &object->properties[i];
-
-    if (property->key->type == json_null) continue;
-
-    if (first) first = false;
-    else {
-      err = json__utf16_encoder_append(enc, (utf16_t *) L",", 1);
-      if (err < 0) return err;
-    }
-
-    err = json__encode_utf16le_property(property, enc);
-    if (err < 0) return err;
-  }
-
-  err = json__utf16_encoder_append(enc, (utf16_t *) L"}", 1);
-  if (err < 0) return err;
-
-  return 0;
-}
-
-static inline int
-json__encode_utf16le(const json_t *value, json_utf16_encoder_t *enc) {
-  switch (value->type) {
-  case json_null:
-    return json__encode_utf16le_null(enc);
-
-  case json_boolean:
-    return json__encode_utf16le_boolean(json_to(boolean, value), enc);
-
-  case json_number:
-    return json__encode_utf16le_number(json_to(number, value), enc);
-
-  case json_string:
-    return json__encode_utf16le_string(json_to(string, value), enc);
-
-  case json_array:
-    return json__encode_utf16le_array(json_to(array, value), enc);
-
-  case json_object:
-    return json__encode_utf16le_object(json_to(object, value), enc);
-  }
+  return json__encode_document(value, json_string_utf8, (void **) result);
 }
 
 int
 json_encode_utf16le(const json_t *value, utf16_t **result) {
-  int err;
+  return json__encode_document(value, json_string_utf16le, (void **) result);
+}
 
-  json_utf16_encoder_t enc = {
-    .value = NULL,
-    .len = 0,
-    .capacity = 0,
-  };
+static inline bool
+json__decoder_ended(const json_decoder_t *dec) {
+  return dec->offset >= dec->len;
+}
 
-  err = json__encode_utf16le(value, &enc);
-  if (err < 0) goto err;
+static inline size_t
+json__decoder_remaining(const json_decoder_t *dec) {
+  return dec->len - dec->offset;
+}
 
-  *result = realloc(enc.value, (enc.len + 1) * sizeof(utf16_t));
+static inline utf32_t
+json__decoder_at(const json_decoder_t *dec, size_t offset) {
+  if (dec->encoding == json_string_utf8) return dec->buffer.utf8[offset];
 
-  return 0;
+  return dec->buffer.utf16le[offset];
+}
 
-err:
-  free(enc.value);
+static inline utf32_t
+json__decoder_peek(const json_decoder_t *dec, size_t i) {
+  return json__decoder_at(dec, dec->offset + i);
+}
 
-  return -1;
+static inline utf32_t
+json__decoder_next(json_decoder_t *dec) {
+  utf32_t c = json__decoder_peek(dec, 0);
+
+  dec->offset++;
+
+  return c;
+}
+
+static inline bool
+json__decoder_consume_literal(json_decoder_t *dec, const char *literal) {
+  size_t len = strlen(literal);
+
+  if (json__decoder_remaining(dec) < len) return false;
+
+  for (size_t i = 0; i < len; i++) {
+    if (json__decoder_peek(dec, i) != (utf32_t) literal[i]) return false;
+  }
+
+  dec->offset += len;
+
+  return true;
 }
 
 static inline void
-json__utf8_decoder_skip_whitespace(json_utf8_decoder_t *dec) {
-  while (dec->value < dec->end && isspace(*dec->value)) {
-    dec->value++;
+json__decoder_skip_whitespace(json_decoder_t *dec) {
+  while (!json__decoder_ended(dec)) {
+    utf32_t c = json__decoder_peek(dec, 0);
+
+    if (c != ' ' && c != '\t' && c != '\n' && c != '\r') break;
+
+    dec->offset++;
   }
 }
 
+static inline void
+json__decoder_skip_digits(json_decoder_t *dec) {
+  while (!json__decoder_ended(dec)) {
+    utf32_t c = json__decoder_peek(dec, 0);
+
+    if (c < '0' || c > '9') break;
+
+    dec->offset++;
+  }
+}
+
+static inline bool
+json__decoder_skip_if(json_decoder_t *dec, char a, char b) {
+  if (json__decoder_ended(dec)) return false;
+
+  utf32_t c = json__decoder_peek(dec, 0);
+
+  if (c != (utf32_t) a && c != (utf32_t) b) return false;
+
+  dec->offset++;
+
+  return true;
+}
+
 static inline int
-json__decode_utf8(json_utf8_decoder_t *dec, json_t **result);
+json__decode(json_decoder_t *dec, json_t **result);
 
 static inline int
-json__decode_utf8_number(json_utf8_decoder_t *dec, json_t **result) {
-  const utf8_t *start = dec->value;
+json__decode_number(json_decoder_t *dec, json_t **result) {
+  size_t start = dec->offset;
 
-  if (dec->value < dec->end && *dec->value == '-') dec->value++;
+  json__decoder_skip_if(dec, '-', '-');
 
-  if (dec->value < dec->end && *dec->value == '0') {
-    dec->value++;
-  } else {
-    while (dec->value < dec->end && isdigit(*dec->value)) {
-      dec->value++;
-    }
+  if (!json__decoder_skip_if(dec, '0', '0')) json__decoder_skip_digits(dec);
+
+  if (json__decoder_skip_if(dec, '.', '.')) json__decoder_skip_digits(dec);
+
+  if (json__decoder_skip_if(dec, 'e', 'E')) {
+    json__decoder_skip_if(dec, '+', '-');
+    json__decoder_skip_digits(dec);
   }
 
-  if (dec->value < dec->end && *dec->value == '.') {
-    dec->value++;
-
-    while (dec->value < dec->end && isdigit(*dec->value)) {
-      dec->value++;
-    }
-  }
-
-  if (dec->value < dec->end && (*dec->value == 'e' || *dec->value == 'E')) {
-    dec->value++;
-
-    if (dec->value < dec->end && (*dec->value == '+' || *dec->value == '-')) {
-      dec->value++;
-    }
-
-    while (dec->value < dec->end && isdigit(*dec->value)) {
-      dec->value++;
-    }
-  }
-
-  size_t len = dec->value - start;
+  size_t len = dec->offset - start;
 
   if (len == 0 || len > 64) return -1;
 
@@ -1266,7 +1196,10 @@ json__decode_utf8_number(json_utf8_decoder_t *dec, json_t **result) {
 
   char value[65];
   value[len] = '\0';
-  memcpy(value, start, len);
+
+  for (size_t i = 0; i < len; i++) {
+    value[i] = (char) json__decoder_at(dec, start + i);
+  }
 
   json_number_t *num = malloc(sizeof(json_number_t));
 
@@ -1282,17 +1215,19 @@ json__decode_utf8_number(json_utf8_decoder_t *dec, json_t **result) {
 }
 
 static inline int
-json__decode_utf8_hex(const utf8_t *value, utf32_t *result) {
+json__decode_hex(json_decoder_t *dec, utf32_t *result) {
+  if (json__decoder_remaining(dec) < 4) return -1;
+
   utf32_t code = 0;
 
   for (int i = 0; i < 4; i++) {
-    utf8_t c = value[i];
+    utf32_t c = json__decoder_next(dec);
 
     code <<= 4;
 
-    if (c >= '0' && c <= '9') code |= (utf32_t) (c - '0');
-    else if (c >= 'a' && c <= 'f') code |= (utf32_t) (c - 'a' + 10);
-    else if (c >= 'A' && c <= 'F') code |= (utf32_t) (c - 'A' + 10);
+    if (c >= '0' && c <= '9') code |= c - '0';
+    else if (c >= 'a' && c <= 'f') code |= c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') code |= c - 'A' + 10;
     else return -1;
   }
 
@@ -1302,125 +1237,123 @@ json__decode_utf8_hex(const utf8_t *value, utf32_t *result) {
 }
 
 static inline int
-json__decode_utf8_escape(json_utf8_decoder_t *dec, utf32_t *result) {
+json__decode_escape(json_decoder_t *dec, utf32_t *result) {
   int err;
 
-  if (dec->end - dec->value < 4) return -1;
-
   utf32_t code;
-  err = json__decode_utf8_hex(dec->value, &code);
+  err = json__decode_hex(dec, &code);
   if (err < 0) return err;
 
-  dec->value += 4;
+  if (code >= 0xd800 && code <= 0xdbff && json__decoder_remaining(dec) >= 6 && json__decoder_peek(dec, 0) == '\\' && json__decoder_peek(dec, 1) == 'u') {
+    size_t offset = dec->offset;
 
-  if (code >= 0xd800 && code <= 0xdbff && dec->end - dec->value >= 6 && dec->value[0] == '\\' && dec->value[1] == 'u') {
+    dec->offset += 2;
+
     utf32_t low;
-    err = json__decode_utf8_hex(dec->value + 2, &low);
+    err = json__decode_hex(dec, &low);
 
     if (err == 0 && low >= 0xdc00 && low <= 0xdfff) {
-      dec->value += 6;
-
       code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+    } else {
+      dec->offset = offset;
     }
   }
-
-  // A surrogate that pairs with nothing has no scalar value, and UTF-8 holds
-  // scalar values only.
-  if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd;
 
   *result = code;
 
   return 0;
 }
 
+// Reads the string at the decoder's position and writes it to `data`, or only
+// measures it when `data` is NULL.
 static inline int
-json__decode_utf8_string(json_utf8_decoder_t *dec, json_t **result) {
+json__decode_string_into(json_decoder_t *dec, void *data, size_t *len) {
   int err;
 
-  const utf8_t *start = ++dec->value;
-
-  size_t len = 0;
-
-  while (true) {
-    if (dec->value >= dec->end) return -1;
-
-    utf8_t c = *dec->value++;
-
-    if (c == '"') break;
-
-    if (c == '\\') {
-      if (dec->value >= dec->end) return -1;
-
-      utf8_t e = *dec->value++;
-
-      if (e == '\"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
-        ;
-      } else if (e == 'u') {
-        utf32_t code;
-        err = json__decode_utf8_escape(dec, &code);
-        if (err < 0) return err;
-
-        len += utf8_length_from_utf32(&code, 1);
-
-        continue;
-      } else {
-        return -1;
-      }
-    }
-
-    len++;
-  }
-
-  if (result == NULL) return 0;
-
-  json_string_t *str = malloc(sizeof(json_string_t) + (len + 1) * sizeof(utf8_t));
-
-  if (str == NULL) return -1;
-
-  void *data = ((char *) str) + sizeof(json_string_t);
-
-  str->type = json_string;
-  str->refs = 1;
-  str->encoding = json_string_utf8;
-  str->value.utf8 = data;
-  str->value.utf8[len] = '\0';
-
-  dec->value = start;
+  dec->offset++;
 
   size_t i = 0;
 
   while (true) {
-    utf8_t c = *dec->value++;
+    if (json__decoder_ended(dec)) return -1;
+
+    utf32_t c = json__decoder_next(dec);
 
     if (c == '"') break;
 
-    if (c == '\\') {
-      utf8_t e = *dec->value++;
-
-      if (e == '\"' || e == '\\' || e == '/') {
-        c = e;
-      } else if (e == 'b') {
-        c = '\b';
-      } else if (e == 'f') {
-        c = '\f';
-      } else if (e == 'n') {
-        c = '\n';
-      } else if (e == 'r') {
-        c = '\r';
-      } else if (e == 't') {
-        c = '\t';
-      } else if (e == 'u') {
-        utf32_t code;
-        json__decode_utf8_escape(dec, &code);
-
-        i += utf32_convert_to_utf8(&code, 1, &str->value.utf8[i]);
-
-        continue;
-      }
+    if (c != '\\') {
+      i += json__write_unit(dec->encoding, data, i, c);
+      continue;
     }
 
-    str->value.utf8[i++] = c;
+    if (json__decoder_ended(dec)) return -1;
+
+    c = json__decoder_next(dec);
+
+    switch (c) {
+    case '"':
+    case '\\':
+    case '/':
+      break;
+    case 'b':
+      c = '\b';
+      break;
+    case 'f':
+      c = '\f';
+      break;
+    case 'n':
+      c = '\n';
+      break;
+    case 'r':
+      c = '\r';
+      break;
+    case 't':
+      c = '\t';
+      break;
+    case 'u':
+      err = json__decode_escape(dec, &c);
+      if (err < 0) return err;
+
+      i += json__write_code(dec->encoding, data, i, c);
+      continue;
+    default:
+      return -1;
+    }
+
+    i += json__write_unit(dec->encoding, data, i, c);
   }
+
+  *len = i;
+
+  return 0;
+}
+
+static inline int
+json__decode_string(json_decoder_t *dec, json_t **result) {
+  int err;
+
+  size_t start = dec->offset;
+
+  size_t len;
+  err = json__decode_string_into(dec, NULL, &len);
+  if (err < 0) return err;
+
+  if (result == NULL) return 0;
+
+  json_string_t *str = malloc(sizeof(json_string_t) + (len + 1) * json__encoding_unit_size(dec->encoding));
+
+  if (str == NULL) return -1;
+
+  str->type = json_string;
+  str->refs = 1;
+  str->encoding = dec->encoding;
+  str->value.data = ((char *) str) + sizeof(json_string_t);
+
+  json__write_unit(str->encoding, str->value.data, len, 0);
+
+  dec->offset = start;
+
+  json__decode_string_into(dec, str->value.data, &len);
 
   *result = (json_t *) str;
 
@@ -1428,35 +1361,33 @@ json__decode_utf8_string(json_utf8_decoder_t *dec, json_t **result) {
 }
 
 static inline int
-json__decode_utf8_array(json_utf8_decoder_t *dec, json_t **result) {
+json__decode_array(json_decoder_t *dec, json_t **result) {
   int err;
 
-  const utf8_t *start = ++dec->value;
+  size_t start = ++dec->offset;
 
   size_t len = 0;
 
   while (true) {
-    json__utf8_decoder_skip_whitespace(dec);
+    json__decoder_skip_whitespace(dec);
 
-    if (dec->value >= dec->end) return -1;
+    if (json__decoder_ended(dec)) return -1;
 
-    utf8_t c = *dec->value;
-
-    if (c == ']') {
-      dec->value++;
+    if (json__decoder_peek(dec, 0) == ']') {
+      dec->offset++;
       break;
     }
 
-    err = json__decode_utf8(dec, NULL);
+    err = json__decode(dec, NULL);
     if (err < 0) return err;
 
     len++;
 
-    json__utf8_decoder_skip_whitespace(dec);
+    json__decoder_skip_whitespace(dec);
 
-    if (dec->value >= dec->end) return -1;
+    if (json__decoder_ended(dec)) return -1;
 
-    c = *dec->value++;
+    utf32_t c = json__decoder_next(dec);
 
     if (c == ']') break;
     else if (c != ',') return -1;
@@ -1472,28 +1403,22 @@ json__decode_utf8_array(json_utf8_decoder_t *dec, json_t **result) {
   arr->refs = 1;
   arr->len = len;
 
-  dec->value = start;
+  dec->offset = start;
 
-  size_t i = 0;
+  for (size_t i = 0; i < len; i++) {
+    json__decoder_skip_whitespace(dec);
 
-  while (true) {
-    json__utf8_decoder_skip_whitespace(dec);
+    json__decode(dec, &arr->values[i]);
 
-    utf8_t c = *dec->value;
+    json__decoder_skip_whitespace(dec);
 
-    if (c == ']') {
-      dec->value++;
-      break;
-    }
+    dec->offset++;
+  }
 
-    err = json__decode_utf8(dec, &arr->values[i++]);
-    (void) err;
+  if (len == 0) {
+    json__decoder_skip_whitespace(dec);
 
-    json__utf8_decoder_skip_whitespace(dec);
-
-    c = *dec->value++;
-
-    if (c == ']') break;
+    dec->offset++;
   }
 
   *result = (json_t *) arr;
@@ -1502,48 +1427,46 @@ json__decode_utf8_array(json_utf8_decoder_t *dec, json_t **result) {
 }
 
 static inline int
-json__decode_utf8_object(json_utf8_decoder_t *dec, json_t **result) {
+json__decode_object(json_decoder_t *dec, json_t **result) {
   int err;
 
-  const utf8_t *start = ++dec->value;
+  size_t start = ++dec->offset;
 
   size_t len = 0;
 
   while (true) {
-    json__utf8_decoder_skip_whitespace(dec);
+    json__decoder_skip_whitespace(dec);
 
-    if (dec->value >= dec->end) return -1;
+    if (json__decoder_ended(dec)) return -1;
 
-    utf8_t c = *dec->value;
+    utf32_t c = json__decoder_peek(dec, 0);
 
     if (c == '}') {
-      dec->value++;
+      dec->offset++;
       break;
     }
 
-    err = json__decode_utf8_string(dec, NULL);
+    if (c != '"') return -1;
+
+    err = json__decode_string(dec, NULL);
     if (err < 0) return err;
 
-    json__utf8_decoder_skip_whitespace(dec);
+    json__decoder_skip_whitespace(dec);
 
-    if (dec->value >= dec->end) return -1;
+    if (json__decoder_ended(dec)) return -1;
 
-    c = *dec->value++;
+    if (json__decoder_next(dec) != ':') return -1;
 
-    if (c != ':') return -1;
-
-    json__utf8_decoder_skip_whitespace(dec);
-
-    err = json__decode_utf8(dec, NULL);
+    err = json__decode(dec, NULL);
     if (err < 0) return err;
 
     len++;
 
-    json__utf8_decoder_skip_whitespace(dec);
+    json__decoder_skip_whitespace(dec);
 
-    if (dec->value >= dec->end) return -1;
+    if (json__decoder_ended(dec)) return -1;
 
-    c = *dec->value++;
+    c = json__decoder_next(dec);
 
     if (c == '}') break;
     else if (c != ',') return -1;
@@ -1559,39 +1482,30 @@ json__decode_utf8_object(json_utf8_decoder_t *dec, json_t **result) {
   obj->refs = 1;
   obj->len = len;
 
-  dec->value = start;
+  dec->offset = start;
 
-  size_t i = 0;
+  for (size_t i = 0; i < len; i++) {
+    json_property_t *property = &obj->properties[i];
 
-  while (true) {
-    json__utf8_decoder_skip_whitespace(dec);
+    json__decoder_skip_whitespace(dec);
 
-    utf8_t c = *dec->value;
+    json__decode_string(dec, &property->key);
 
-    if (c == '}') {
-      dec->value++;
-      break;
-    }
+    json__decoder_skip_whitespace(dec);
 
-    json_property_t *property = &obj->properties[i++];
+    dec->offset++;
 
-    err = json__decode_utf8_string(dec, &property->key);
-    (void) err;
+    json__decode(dec, &property->value);
 
-    json__utf8_decoder_skip_whitespace(dec);
+    json__decoder_skip_whitespace(dec);
 
-    (void) *dec->value++;
+    dec->offset++;
+  }
 
-    json__utf8_decoder_skip_whitespace(dec);
+  if (len == 0) {
+    json__decoder_skip_whitespace(dec);
 
-    err = json__decode_utf8(dec, &property->value);
-    (void) err;
-
-    json__utf8_decoder_skip_whitespace(dec);
-
-    c = *dec->value++;
-
-    if (c == '}') break;
+    dec->offset++;
   }
 
   *result = (json_t *) obj;
@@ -1600,88 +1514,55 @@ json__decode_utf8_object(json_utf8_decoder_t *dec, json_t **result) {
 }
 
 static inline int
-json__decode_utf8(json_utf8_decoder_t *dec, json_t **result) {
-  json__utf8_decoder_skip_whitespace(dec);
+json__decode(json_decoder_t *dec, json_t **result) {
+  json__decoder_skip_whitespace(dec);
 
-  if (
-    dec->end - dec->value >= 4 &&
-    dec->value[0] == 't' &&
-    dec->value[1] == 'r' &&
-    dec->value[2] == 'u' &&
-    dec->value[3] == 'e'
-  ) {
-    dec->value += 4;
+  if (json__decoder_ended(dec)) return -1;
 
+  if (json__decoder_consume_literal(dec, "true")) {
     if (result) *result = (json_t *) &json__true;
 
     return 0;
   }
 
-  if (
-    dec->end - dec->value >= 5 &&
-    dec->value[0] == 'f' &&
-    dec->value[1] == 'a' &&
-    dec->value[2] == 'l' &&
-    dec->value[3] == 's' &&
-    dec->value[4] == 'e'
-  ) {
-    dec->value += 5;
-
+  if (json__decoder_consume_literal(dec, "false")) {
     if (result) *result = (json_t *) &json__false;
 
     return 0;
   }
 
-  if (
-    dec->end - dec->value >= 4 &&
-    dec->value[0] == 'n' &&
-    dec->value[1] == 'u' &&
-    dec->value[2] == 'l' &&
-    dec->value[3] == 'l'
-  ) {
-    dec->value += 4;
-
+  if (json__decoder_consume_literal(dec, "null")) {
     if (result) *result = (json_t *) &json__null;
 
     return 0;
   }
 
-  utf8_t c = *dec->value;
+  switch (json__decoder_peek(dec, 0)) {
+  case '"':
+    return json__decode_string(dec, result);
 
-  if (c == '"') {
-    return json__decode_utf8_string(dec, result);
+  case '[':
+    return json__decode_array(dec, result);
+
+  case '{':
+    return json__decode_object(dec, result);
+
+  default:
+    return json__decode_number(dec, result);
   }
-
-  if (c == '[') {
-    return json__decode_utf8_array(dec, result);
-  }
-
-  if (c == '{') {
-    return json__decode_utf8_object(dec, result);
-  }
-
-  return json__decode_utf8_number(dec, result);
 }
 
-int
-json_decode_utf8(const utf8_t *buffer, size_t len, json_t **result) {
+static inline int
+json__decode_document(json_decoder_t *dec, json_t **result) {
   int err;
 
-  if (len == (size_t) -1) len = strlen((char *) buffer);
-
-  json_utf8_decoder_t dec = {
-    .value = buffer,
-    .start = buffer,
-    .end = buffer + len,
-  };
-
   json_t *value;
-  err = json__decode_utf8(&dec, &value);
+  err = json__decode(dec, &value);
   if (err < 0) return err;
 
-  json__utf8_decoder_skip_whitespace(&dec);
+  json__decoder_skip_whitespace(dec);
 
-  if (dec.value != dec.end) {
+  if (!json__decoder_ended(dec)) {
     json_deref(value);
 
     return -1;
@@ -1689,10 +1570,33 @@ json_decode_utf8(const utf8_t *buffer, size_t len, json_t **result) {
 
   *result = value;
 
-  return err;
+  return 0;
+}
+
+int
+json_decode_utf8(const utf8_t *buffer, size_t len, json_t **result) {
+  if (len == (size_t) -1) len = strlen((char *) buffer);
+
+  json_decoder_t dec = {
+    .encoding = json_string_utf8,
+    .buffer.utf8 = buffer,
+    .offset = 0,
+    .len = len,
+  };
+
+  return json__decode_document(&dec, result);
 }
 
 int
 json_decode_utf16le(const utf16_t *buffer, size_t len, json_t **result) {
-  return -1;
+  if (len == (size_t) -1) len = json__utf16_length(buffer);
+
+  json_decoder_t dec = {
+    .encoding = json_string_utf16le,
+    .buffer.utf16le = buffer,
+    .offset = 0,
+    .len = len,
+  };
+
+  return json__decode_document(&dec, result);
 }

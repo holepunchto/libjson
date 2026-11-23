@@ -2,6 +2,8 @@ add_test_executables(
   compare-array.c
   compare-object.c
   compare-string-utf16le.c
+  decode-utf16le.c
+  decode-utf16le-string-unicode.c
   decode-utf8-array.c
   decode-utf8-array-empty.c
   decode-utf8-false.c
@@ -15,6 +17,9 @@ add_test_executables(
   decode-utf8-string-escape-unicode.c
   decode-utf8-true.c
   decode-utf8-whitespace.c
+  encode-convert.c
+  encode-utf16le.c
+  encode-utf8.c
   equal-array.c
   equal-object.c
   LINK
