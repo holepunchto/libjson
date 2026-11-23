@@ -1,6 +1,7 @@
 add_test_executables(
   compare-array.c
   compare-object.c
+  compare-string-mixed.c
   compare-string-utf16le.c
   decode-utf16le.c
   decode-utf16le-string-unicode.c

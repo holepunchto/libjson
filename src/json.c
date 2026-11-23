@@ -143,27 +143,107 @@ json__utf16_length(const utf16_t *s) {
   return len;
 }
 
+static inline utf32_t
+json__read_code_utf8(const utf8_t *data, size_t len, size_t *i) {
+  utf32_t code = data[(*i)++];
+
+  if (code < 0x80) return code;
+
+  size_t n;
+
+  if ((code & 0xe0) == 0xc0) n = 1, code &= 0x1f;
+  else if ((code & 0xf0) == 0xe0) n = 2, code &= 0x0f;
+  else if ((code & 0xf8) == 0xf0) n = 3, code &= 0x07;
+  else return 0xfffd;
+
+  while (n-- > 0) {
+    if (*i >= len || (data[*i] & 0xc0) != 0x80) return 0xfffd;
+
+    code = (code << 6) | (data[(*i)++] & 0x3f);
+  }
+
+  return code;
+}
+
+static inline utf32_t
+json__read_code_utf16le(const utf16_t *data, size_t len, size_t *i) {
+  utf32_t code = data[(*i)++];
+
+  if (code >= 0xd800 && code <= 0xdbff && *i < len && data[*i] >= 0xdc00 && data[*i] <= 0xdfff) {
+    code = 0x10000 + ((code - 0xd800) << 10) + (data[(*i)++] - 0xdc00);
+  }
+
+  return code;
+}
+
+static inline size_t
+json__string_length(const json_string_t *string) {
+  if (string->encoding == json_string_utf8) return strlen((char *) string->value.utf8);
+
+  return json__utf16_length(string->value.utf16le);
+}
+
+static inline utf32_t
+json__string_read_code(const json_string_t *string, size_t len, size_t *i) {
+  if (string->encoding == json_string_utf8) return json__read_code_utf8(string->value.utf8, len, i);
+
+  return json__read_code_utf16le(string->value.utf16le, len, i);
+}
+
+static inline utf32_t
+json__string_read_unit(const json_string_t *string, size_t *i) {
+  if (string->encoding == json_string_utf8) return string->value.utf8[(*i)++];
+
+  return string->value.utf16le[(*i)++];
+}
+
+// Surrogates encode code points above U+FFFF, so they must sort after the code
+// units U+E000 to U+FFFF for code unit order to match code point order.
+static inline utf32_t
+json__utf16_code_point_order(utf16_t unit) {
+  if (unit >= 0xe000) return unit - 0x800;
+  if (unit >= 0xd800) return unit + 0x2000;
+  return unit;
+}
+
 static inline int
-json__utf16_compare(const utf16_t *a, const utf16_t *b) {
+json__compare_utf16(const utf16_t *a, const utf16_t *b) {
   while (*a != 0 && *a == *b)
     a++, b++;
 
-  return *a < *b ? -1 : *a > *b ? 1
-                                : 0;
+  utf32_t x = json__utf16_code_point_order(*a);
+  utf32_t y = json__utf16_code_point_order(*b);
+
+  return x < y ? -1 : x > y ? 1
+                            : 0;
+}
+
+static inline int
+json__compare_string(const json_string_t *a, const json_string_t *b) {
+  if (a->encoding == b->encoding) {
+    if (a->encoding == json_string_utf8) return strcmp((char *) a->value.utf8, (char *) b->value.utf8);
+
+    return json__compare_utf16(a->value.utf16le, b->value.utf16le);
+  }
+
+  size_t a_len = json__string_length(a), b_len = json__string_length(b);
+
+  size_t i = 0, j = 0;
+
+  while (i < a_len && j < b_len) {
+    utf32_t x = json__string_read_code(a, a_len, &i);
+    utf32_t y = json__string_read_code(b, b_len, &j);
+
+    if (x != y) return x < y ? -1 : 1;
+  }
+
+  return i < a_len ? 1 : j < b_len ? -1
+                                   : 0;
 }
 
 static inline bool
 json__equal_string(const json_string_t *a, const json_string_t *b) {
-  if (a->encoding != b->encoding) return false;
-
-  switch (a->encoding) {
-  case json_string_utf8:
-  default:
-    return strcmp((char *) a->value.utf8, (char *) b->value.utf8) == 0;
-
-  case json_string_utf16le:
-    return json__utf16_compare(a->value.utf16le, b->value.utf16le) == 0;
-  }
+  return json__compare_string(a, b) == 0;
 }
 
 static inline bool
@@ -257,23 +337,6 @@ static inline int
 json__compare_number(const json_number_t *a, const json_number_t *b) {
   return a->value < b->value ? -1 : a->value > b->value ? 1
                                                         : 0;
-}
-
-static inline int
-json__compare_string(const json_string_t *a, const json_string_t *b) {
-  if (a->encoding != b->encoding) {
-    return a->encoding < b->encoding ? -1 : a->encoding > b->encoding ? 1
-                                                                      : 0;
-  }
-
-  switch (a->encoding) {
-  case json_string_utf8:
-  default:
-    return strcmp((char *) a->value.utf8, (char *) b->value.utf8);
-
-  case json_string_utf16le:
-    return json__utf16_compare(a->value.utf16le, b->value.utf16le);
-  }
 }
 
 static inline int
@@ -794,39 +857,6 @@ json__write_code(json_encoding_t encoding, void *data, size_t i, utf32_t code) {
   return 2;
 }
 
-static inline utf32_t
-json__read_code_utf8(const utf8_t *data, size_t len, size_t *i) {
-  utf32_t code = data[(*i)++];
-
-  if (code < 0x80) return code;
-
-  size_t n;
-
-  if ((code & 0xe0) == 0xc0) n = 1, code &= 0x1f;
-  else if ((code & 0xf0) == 0xe0) n = 2, code &= 0x0f;
-  else if ((code & 0xf8) == 0xf0) n = 3, code &= 0x07;
-  else return 0xfffd;
-
-  while (n-- > 0) {
-    if (*i >= len || (data[*i] & 0xc0) != 0x80) return 0xfffd;
-
-    code = (code << 6) | (data[(*i)++] & 0x3f);
-  }
-
-  return code;
-}
-
-static inline utf32_t
-json__read_code_utf16le(const utf16_t *data, size_t len, size_t *i) {
-  utf32_t code = data[(*i)++];
-
-  if (code >= 0xd800 && code <= 0xdbff && *i < len && data[*i] >= 0xdc00 && data[*i] <= 0xdfff) {
-    code = 0x10000 + ((code - 0xd800) << 10) + (data[(*i)++] - 0xdc00);
-  }
-
-  return code;
-}
-
 static inline size_t
 json__encoding_unit_size(json_encoding_t encoding) {
   return encoding == json_string_utf8 ? sizeof(utf8_t) : sizeof(utf16_t);
@@ -955,18 +985,19 @@ static inline int
 json__encode_string(const json_string_t *string, json_encoder_t *enc) {
   int err;
 
-  bool utf8 = string->encoding == json_string_utf8;
-
-  size_t len = utf8 ? strlen((char *) string->value.utf8) : json__utf16_length(string->value.utf16le);
+  size_t len = json__string_length(string);
 
   err = json__encoder_append_unit(enc, '"');
   if (err < 0) return err;
 
-  for (size_t i = 0; i < len;) {
-    utf32_t c = utf8 ? json__read_code_utf8(string->value.utf8, len, &i) : json__read_code_utf16le(string->value.utf16le, len, &i);
+  bool same = string->encoding == enc->encoding;
 
-    if (c >= 32 && c != '"' && c != '\\') err = json__encoder_append_code(enc, c);
-    else err = json__encode_escape(c, enc);
+  for (size_t i = 0; i < len;) {
+    utf32_t c = same ? json__string_read_unit(string, &i) : json__string_read_code(string, len, &i);
+
+    if (c < 32 || c == '"' || c == '\\') err = json__encode_escape(c, enc);
+    else if (same) err = json__encoder_append_unit(enc, c);
+    else err = json__encoder_append_code(enc, c);
 
     if (err < 0) return err;
   }
