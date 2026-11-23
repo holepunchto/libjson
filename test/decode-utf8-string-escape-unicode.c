@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <utf.h>
 
-#include "../include/json.h"
+#include <json.h>
 
 static void
 compare(const char *source, const char *expected) {

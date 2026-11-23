@@ -1,17 +1,26 @@
 {
   "private": true,
-  "name": "libjcon",
+  "name": "libjson",
+  "scripts": {
+    "format": "prettier --write .",
+    "lint": "prettier --check ."
+  },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/holepunchto/libjcon.git"
+    "url": "git+https://github.com/holepunchto/libjson.git"
   },
   "author": "Holepunch",
   "license": "Apache-2.0",
   "bugs": {
-    "url": "https://github.com/holepunchto/libjcon/issues"
+    "url": "https://github.com/holepunchto/libjson/issues"
   },
-  "homepage": "https://github.com/holepunchto/libjcon#readme",
+  "homepage": "https://github.com/holepunchto/libjson#readme",
   "devDependencies": {
-    "cmake-fetch": "^1.4.7"
+    "cmake-fetch": "^1.4.7",
+    "cmake-prelude": "^0.1.0",
+    "cmake-test": "^0.1.6",
+    "lunte": "^1.8.0",
+    "prettier": "^3.8.3",
+    "prettier-config-holepunch": "^2.0.0"
   }
 }

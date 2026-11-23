@@ -2,7 +2,7 @@
 #include <string.h>
 #include <utf.h>
 
-#include "../include/json.h"
+#include <json.h>
 
 int
 main() {

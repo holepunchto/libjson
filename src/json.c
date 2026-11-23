@@ -132,6 +132,21 @@ json__equal_number(const json_number_t *a, const json_number_t *b) {
   return a->value == b->value;
 }
 
+static inline size_t
+json__utf16_length(const utf16_t *s) {
+  size_t len = 0;
+  while (s[len] != 0) len++;
+  return len;
+}
+
+static inline int
+json__utf16_compare(const utf16_t *a, const utf16_t *b) {
+  while (*a != 0 && *a == *b) a++, b++;
+
+  return *a < *b ? -1 : *a > *b ? 1
+                                : 0;
+}
+
 static inline bool
 json__equal_string(const json_string_t *a, const json_string_t *b) {
   if (a->encoding != b->encoding) return false;
@@ -142,17 +157,62 @@ json__equal_string(const json_string_t *a, const json_string_t *b) {
     return strcmp((char *) a->value.utf8, (char *) b->value.utf8) == 0;
 
   case json_string_utf16le:
-    return wcscmp((wchar_t *) a->value.utf16le, (wchar_t *) b->value.utf16le) == 0;
+    return json__utf16_compare(a->value.utf16le, b->value.utf16le) == 0;
   }
 }
 
 static inline bool
 json__equal_array(const json_array_t *a, const json_array_t *b) {
+  if (a->len != b->len) return false;
+
+  for (size_t i = 0, n = a->len; i < n; i++) {
+    if (!json_equal(a->values[i], b->values[i])) return false;
+  }
+
   return true;
 }
 
 static inline bool
+json__property_matches(const json_property_t *property, const json_t *key) {
+  return property->key->type != json_null && json__equal_string(json_to(string, property->key), json_to(string, key));
+}
+
+static inline const json_property_t *
+json__find_property(const json_object_t *object, const json_t *key) {
+  for (size_t i = 0, n = object->len; i < n; i++) {
+    const json_property_t *property = &object->properties[i];
+
+    if (json__property_matches(property, key)) return property;
+  }
+
+  return NULL;
+}
+
+static inline size_t
+json__count_properties(const json_object_t *object) {
+  size_t count = 0;
+
+  for (size_t i = 0, n = object->len; i < n; i++) {
+    if (object->properties[i].key->type != json_null) count++;
+  }
+
+  return count;
+}
+
+static inline bool
 json__equal_object(const json_object_t *a, const json_object_t *b) {
+  if (json__count_properties(a) != json__count_properties(b)) return false;
+
+  for (size_t i = 0, n = a->len; i < n; i++) {
+    const json_property_t *property = &a->properties[i];
+
+    if (property->key->type == json_null) continue;
+
+    const json_property_t *other = json__find_property(b, property->key);
+
+    if (other == NULL || !json_equal(property->value, other->value)) return false;
+  }
+
   return true;
 }
 
@@ -160,7 +220,6 @@ bool
 json_equal(const json_t *a, const json_t *b) {
   if (a->type != b->type) return false;
 
-  return false;
   switch (a->type) {
   case json_null:
   default:
@@ -183,19 +242,19 @@ json_equal(const json_t *a, const json_t *b) {
   }
 }
 
-static inline bool
+static inline int
 json__compare_boolean(const json_boolean_t *a, const json_boolean_t *b) {
   return a->value < b->value ? -1 : a->value > b->value ? 1
                                                         : 0;
 }
 
-static inline bool
+static inline int
 json__compare_number(const json_number_t *a, const json_number_t *b) {
   return a->value < b->value ? -1 : a->value > b->value ? 1
                                                         : 0;
 }
 
-static inline bool
+static inline int
 json__compare_string(const json_string_t *a, const json_string_t *b) {
   if (a->encoding != b->encoding) {
     return a->encoding < b->encoding ? -1 : a->encoding > b->encoding ? 1
@@ -208,23 +267,60 @@ json__compare_string(const json_string_t *a, const json_string_t *b) {
     return strcmp((char *) a->value.utf8, (char *) b->value.utf8);
 
   case json_string_utf16le:
-    return wcscmp((wchar_t *) a->value.utf16le, (wchar_t *) b->value.utf16le);
+    return json__utf16_compare(a->value.utf16le, b->value.utf16le);
   }
 }
 
-static inline bool
+static inline int
 json__compare_array(const json_array_t *a, const json_array_t *b) {
-  return 0;
+  for (size_t i = 0, n = a->len < b->len ? a->len : b->len; i < n; i++) {
+    int result = json_compare(a->values[i], b->values[i]);
+
+    if (result != 0) return result;
+  }
+
+  return a->len < b->len ? -1 : a->len > b->len ? 1
+                                                : 0;
 }
 
-static inline bool
-json__property_matches(json_property_t *property, const json_t *key) {
-  return property->key->type != json_null && json__equal_string(json_to(string, property->key), json_to(string, key));
+// Finds the property with the smallest key that sorts after `previous`, or
+// the smallest key overall if `previous` is NULL. Walking an object this way
+// visits its properties in key order without allocating.
+static inline const json_property_t *
+json__next_property(const json_object_t *object, const json_property_t *previous) {
+  const json_property_t *next = NULL;
+
+  for (size_t i = 0, n = object->len; i < n; i++) {
+    const json_property_t *property = &object->properties[i];
+
+    if (property->key->type == json_null) continue;
+
+    if (previous && json_compare(property->key, previous->key) <= 0) continue;
+
+    if (next == NULL || json_compare(property->key, next->key) < 0) next = property;
+  }
+
+  return next;
 }
 
-static inline bool
+static inline int
 json__compare_object(const json_object_t *a, const json_object_t *b) {
-  return 0;
+  const json_property_t *pa = json__next_property(a, NULL);
+  const json_property_t *pb = json__next_property(b, NULL);
+
+  while (pa && pb) {
+    int result = json_compare(pa->key, pb->key);
+    if (result != 0) return result;
+
+    result = json_compare(pa->value, pb->value);
+    if (result != 0) return result;
+
+    pa = json__next_property(a, pa);
+    pb = json__next_property(b, pb);
+  }
+
+  return pa ? 1 : pb ? -1
+                     : 0;
 }
 
 int
@@ -429,7 +525,7 @@ json_create_string_utf8(const utf8_t *value, size_t len, json_t **result) {
 
 int
 json_create_string_utf16le(const utf16_t *value, size_t len, json_t **result) {
-  if (len == (size_t) -1) len = wcslen((wchar_t *) value);
+  if (len == (size_t) -1) len = json__utf16_length(value);
 
   json_string_t *str = malloc(sizeof(json_string_t) + (len + 1) * sizeof(utf16_t));
 
@@ -715,7 +811,7 @@ static inline int
 json__utf16_encoder_append(json_utf16_encoder_t *enc, utf16_t *value, size_t len) {
   int err;
 
-  if (len == (size_t) -1) len = wcslen((wchar_t *) value);
+  if (len == (size_t) -1) len = json__utf16_length(value);
 
   err = json__utf16_encoder_ensure_capacity(enc, len);
   if (err < 0) return err;
@@ -955,7 +1051,7 @@ json__encode_utf16le_string(const json_string_t *string, json_utf16_encoder_t *e
   err = json__utf16_encoder_append(enc, (utf16_t *) L"\"", 1);
   if (err < 0) return err;
 
-  size_t len = wcslen((wchar_t *) string->value.utf16le);
+  size_t len = json__utf16_length(string->value.utf16le);
 
   err = json__utf16_encoder_ensure_capacity(enc, len);
   if (err < 0) return err;

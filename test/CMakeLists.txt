@@ -1,43 +1,22 @@
-list(APPEND tests
-  decode-utf8-array
-  decode-utf8-array-empty
-  decode-utf8-false
-  decode-utf8-null
-  decode-utf8-object
-  decode-utf8-object-empty
-  decode-utf8-object-keys
-  decode-utf8-string
-  decode-utf8-string-empty
-  decode-utf8-string-escape
-  decode-utf8-string-escape-unicode
-  decode-utf8-true
-  decode-utf8-whitespace
+add_test_executables(
+  compare-array.c
+  compare-object.c
+  compare-string-utf16le.c
+  decode-utf8-array.c
+  decode-utf8-array-empty.c
+  decode-utf8-false.c
+  decode-utf8-null.c
+  decode-utf8-object.c
+  decode-utf8-object-empty.c
+  decode-utf8-object-keys.c
+  decode-utf8-string.c
+  decode-utf8-string-empty.c
+  decode-utf8-string-escape.c
+  decode-utf8-string-escape-unicode.c
+  decode-utf8-true.c
+  decode-utf8-whitespace.c
+  equal-array.c
+  equal-object.c
+  LINK
+    json::<TYPE>
 )
-
-foreach(test IN LISTS tests)
-  add_executable(${test} ${test}.c)
-
-  target_link_libraries(
-    ${test}
-    PRIVATE
-      json_static
-  )
-
-  target_include_directories(
-    ${test}
-    PRIVATE
-      $<TARGET_PROPERTY:json,INTERFACE_INCLUDE_DIRECTORIES>
-  )
-
-  add_test(
-    NAME ${test}
-    COMMAND ${test}
-    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-  )
-
-  set_tests_properties(
-    ${test}
-    PROPERTIES
-    TIMEOUT 30
-  )
-endforeach()
